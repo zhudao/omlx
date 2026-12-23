@@ -79,6 +79,7 @@ from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
+from ..patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
 from ..reasoning_effort import (
@@ -1876,7 +1877,10 @@ def _literal_media_token_pattern(
             tokens.add(token)
     if not tokens:
         return None
-    return re.compile("|".join(map(re.escape, sorted(tokens, key=len, reverse=True))))
+    patterns = [re.escape(token) for token in sorted(tokens, key=len, reverse=True)]
+    if model_type == "locateanything":
+        patterns.append(r"<image-\d+>")
+    return re.compile("|".join(patterns))
 
 
 def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
@@ -3159,11 +3163,15 @@ class VLMBatchedEngine(BaseEngine):
         """Return the model a DFlash drafter binds to, ready for captures.
 
         Language models without speculative rollback (Muse Glimmer) gain
-        layer captures and rollback here, before the drafter binds.
+        layer captures and rollback here, before the drafter binds. Their
+        batch caches roll back per row, so several requests draft together.
         """
         language_model = self._vlm_model.language_model
         if not hasattr(language_model, "rollback_speculative_cache"):
             drafter_target.apply(language_model)
+        if getattr(language_model, "_omlx_drafter_target", False):
+            apply_qwen35_deferred_realign_patch()
+            language_model._omlx_drafter_single_row = False
         return self._vlm_model
 
     def set_dflash_drafter(self, drafter: Any) -> None:
@@ -4691,6 +4699,8 @@ class VLMBatchedEngine(BaseEngine):
                 "boi_token" if model_type == "gemma3" else "image_token",
                 None,
             )
+            if model_type == "locateanything":
+                image_token = "<image-1>"
             texts = [item for item in prompts if isinstance(item, str)]
             if (
                 num_images
