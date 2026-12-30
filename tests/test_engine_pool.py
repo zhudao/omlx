@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import pytest
+from fastapi import HTTPException
 
 import omlx.engine_pool as engine_pool_module
 from omlx.engine.batched import BatchedEngine
@@ -38,6 +39,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     Qwen4ExpResidencyEstimate,
 )
 from omlx.scheduler import PrefillEvictionRequest, SchedulerConfig
+from omlx.server import _load_or_wait
 from tests.test_cluster_engine_pool import _deployment
 
 
@@ -4147,6 +4149,32 @@ class TestSingleModelMode:
         assert expired == ["model-a"]
         assert pool.get_loaded_model_ids() == ["model-b"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_gone", [False, True])
+    async def test_request_waits_for_busy_model_unless_client_left(
+        self, pool, client_gone
+    ):
+        for entry in pool._entries.values():
+            entry.estimated_size = 3 * 1024**3 // 2
+        pool._get_final_ceiling = lambda: 2 * 1024**3
+        request = MagicMock()
+        request.is_disconnected = AsyncMock(return_value=False)
+        _, create_engine = self._engine_factory()
+        with (
+            patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine),
+            patch("omlx.engine_pool._settled_phys_footprint", return_value=0),
+        ):
+            async with pool.acquire("model-a"):
+                load = asyncio.create_task(_load_or_wait(pool, "model-b", request))
+                await asyncio.wait({load}, timeout=0.3)
+                assert not load.done()
+                assert pool.get_loaded_model_ids() == ["model-a"]
+                request.is_disconnected.return_value = client_gone
+            await asyncio.wait({load}, timeout=5)
+
+        assert isinstance(load.exception(), HTTPException) is client_gone
+        assert pool.get_loaded_model_ids() == ["model-a" if client_gone else "model-b"]
+
 
 class TestEnginePoolTTL:
     """Tests for TTL expiration checking."""
@@ -6318,24 +6346,32 @@ def _fake_engines(lora_errors):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("base", "profile", "fields"),
+    ("base", "profile", "fields", "engine_type"),
     [
-        ({}, {"temperature": 0.2}, ["None", "None"]),
-        ({"lora_adapter": "x"}, {"temperature": 0.2}, ["'x'", "'x'"]),
-        ({"lora_adapter": "x"}, {"mtp_enabled": True}, ["'x'", "'x'"]),
-        ({"prefill_helper_node_id": "node-1"}, {"lora_adapter": "y"}, ["None", "'y'"]),
-        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2),
+        ({}, {"temperature": 0.2}, ["None", "None"], "batched"),
+        ({"lora_adapter": "x"}, {"temperature": 0.2}, ["'x'", "'x'"], "batched"),
+        ({"lora_adapter": "x"}, {"mtp_enabled": True}, ["'x'", "'x'"], "batched"),
+        (
+            {"prefill_helper_node_id": "node-1"},
+            {"lora_adapter": "y"},
+            ["None", "'y'"],
+            "batched",
+        ),
+        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2, "batched"),
+        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2, "vlm"),
     ],
-    ids=["no-adapter", "static", "static-mtp", "helper", "shared"],
+    ids=["no-adapter", "static", "static-mtp", "helper", "shared", "shared-vlm"],
 )
 async def test_profiles_share_an_engine_that_differs_only_by_adapter(
-    small_mock_model_dir, tmp_path, base, profile, fields
+    small_mock_model_dir, tmp_path, base, profile, fields, engine_type
 ):
     pool, manager = _profile_pool(small_mock_model_dir, tmp_path, base, p=profile)
+    pool.get_entry("model-a").engine_type = engine_type
+    engine_class = "VLMBatchedEngine" if engine_type == "vlm" else "BatchedEngine"
     _, settings = manager.get_exposed_profile_runtime_settings_for_request("model-a:p")
     created, make = _fake_engines({})
     seen = []
-    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+    with patch(f"omlx.engine_pool.{engine_class}", side_effect=make):
         for runtime in (None, settings):
             await pool.get_engine("model-a", runtime_settings=runtime)
             seen.append(dict(pool.get_entry("model-a").runtime_settings_signature))
@@ -6343,6 +6379,36 @@ async def test_profiles_share_an_engine_that_differs_only_by_adapter(
     shared = fields[0].startswith("[")
     expected = [[None, "y"]] if shared else [None] * (1 + (seen[0] != seen[1]))
     assert [engine.lora_adapters for engine in created] == expected
+
+
+@pytest.mark.asyncio
+async def test_base_requests_follow_an_adapter_change_that_needs_no_reload(
+    small_mock_model_dir, tmp_path
+):
+    profiles = {name: {"lora_adapter": name} for name in ("x", "y")}
+    base = {"lora_adapter": "x"}
+    pool, manager = _profile_pool(small_mock_model_dir, tmp_path, base, **profiles)
+    created, make = _fake_engines({})
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        engine = await pool.get_engine("model-a")
+        assert engine.lora_default == "x"
+        manager.set_settings("model-a", ModelSettings(lora_adapter="y"))
+        assert await pool.get_engine("model-a") is engine
+    assert engine.lora_default == "y"
+    assert created == [engine]
+
+
+@pytest.mark.parametrize("model_type", ["diffusion_gemma", "qwen3_omni_moe"])
+def test_models_that_generate_outside_the_scheduler_do_not_share_adapters(
+    small_mock_model_dir, tmp_path, model_type
+):
+    profile = {"lora_adapter": "y"}
+    pool, _ = _profile_pool(small_mock_model_dir, tmp_path, {}, p=profile)
+    entry = pool.get_entry("model-a")
+    entry.engine_type = "vlm"
+    assert pool._lora_adapter_set("model-a", None) == [None, "y"]
+    entry.config_model_type = model_type
+    assert pool._lora_adapter_set("model-a", None) is None
 
 
 @pytest.mark.asyncio

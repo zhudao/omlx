@@ -78,7 +78,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_cache_corruption_error,
 )
-from .lora_adapters import AdapterError, set_adapter
+from .lora_adapters import AdapterError, AdapterSwitch
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -88,7 +88,9 @@ from .patches.inkling2.kernels import (
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import (
+    _advance_processors,
     _live_cache_arrays,
+    _live_processors,
     interrupt_batch_timing,
 )
 from .patches.vlm_batch_kv_capacity import (
@@ -151,6 +153,7 @@ from .utils.metal_sync import (
 from .utils.proc_memory import (
     get_graphics_footprint,
     get_graphics_footprint_compressed,
+    get_non_graphics_footprint,
     get_phys_footprint,
 )
 from .utils.sampling import (
@@ -998,6 +1001,10 @@ def _omlx_advance_grammar_rows(self) -> None:
 _original_generation_batch_step = GenerationBatch._step
 
 
+def _keep_logits(tokens, logits):
+    return logits
+
+
 def _patched_generation_batch_step(self):
     # Build per-batch mRoPE deltas from UID mapping before each step.
     # This handles batch size changes during prompt split/generate.
@@ -1021,13 +1028,28 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
-    if prompt_logits is None:
-        return _original_generation_batch_step(self)
-    self.model = lambda *args, **kwargs: prompt_logits
+    rows = self.logits_processors
+    live = [_live_processors(procs, 1) or [] for procs in rows]
+    inert = [
+        [p for p in procs or [] if p not in kept] for procs, kept in zip(rows, live)
+    ]
+    if any(inert):
+        self.logits_processors = [
+            [*kept, _keep_logits] if skipped else kept
+            for kept, skipped in zip(live, inert)
+        ]
+    if prompt_logits is not None:
+        self.model = lambda *args, **kwargs: prompt_logits
     try:
-        return _original_generation_batch_step(self)
+        result = _original_generation_batch_step(self)
     finally:
         self.model = model
+        self.logits_processors = rows
+    for e, procs in enumerate(inert):
+        if procs:
+            seen = len(self._token_context[e].tokens)
+            _advance_processors(procs, seen - 1, [result[0][e]])
+    return result
 
 
 GenerationBatch._omlx_realign_rows = _omlx_realign_generation_batch_rows
@@ -2894,7 +2916,8 @@ class Scheduler:
         # Chunked prefill queue: requests whose prefill spans multiple steps.
         # Populated when chunked_prefill=True and prompt exceeds prefill_step_size.
         self.prefilling: deque[Request] = deque()
-        self._lora_wrappers: list = []
+        self._chunk_prefilled_tokens = 0
+        self._lora_switch: AdapterSwitch | None = None
         self._prefill_states: dict[str, _PrefillState] = {}
         # Prefill Accelerator session for this model (see attach_prefill_helper).
         self._prefill_helper = None
@@ -5157,11 +5180,11 @@ class Scheduler:
                     )
                 n_to_process = max(n_to_process, atomic_prefix)
 
+            span = n_to_process
             cache_tokens = base_size + processed_tokens
             gathered_core = _chunk_route(n_to_process, cache_tokens)
             try:
                 if not atomic_prefix:
-                    span = n_to_process
                     needed = self._current_usage_bytes() + self._predicted_chunk_transient(
                         span, cache_tokens, gathered_core=gathered_core
                     )
@@ -5210,6 +5233,7 @@ class Scheduler:
 
             # Keep token and embedding slices aligned at the final prefill chunk.
             n_to_process = min(n_to_process, remaining)
+            throttled = n_to_process < span
             if getattr(request, "benchmark_trace", False):
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
@@ -5358,6 +5382,7 @@ class Scheduler:
                 loop_label="external",
                 kv_len=base_size + processed_tokens,
                 requested_step=prefill_step_size,
+                throttled=throttled,
                 gathered_core=gathered_core,
                 unowned_pool_bytes=Scheduler._unowned_pool_bytes(
                     self,
@@ -5606,8 +5631,8 @@ class Scheduler:
             # gathered sample.
             ewma = tracker.bytes_per_token_for(gathered_core)
             recent_reclaim = tracker.recent_reclaim_bytes
-            if ewma > 0:
-                per_token = max(per_token, ewma)
+            scaled = tracker.scaled_tokens_for(gathered_core, n_tokens) / n_tokens
+            per_token = max(per_token, ewma * scaled)
             last_n_tokens = tracker.last_n_tokens_for(gathered_core)
             last_delta_bytes = tracker.last_delta_bytes_for(gathered_core)
             # Charge an EWMA outlier only while its own prefill runs. Once
@@ -5619,8 +5644,7 @@ class Scheduler:
                     last_delta_bytes = 0
             if last_n_tokens > 0 and last_delta_bytes > 0:
                 measured = last_delta_bytes / last_n_tokens
-                if measured > 0:
-                    per_token = max(per_token, measured)
+                per_token = max(per_token, measured * scaled)
         base_prediction = per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
         reallocation_prediction = (
             static_per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
@@ -6210,6 +6234,19 @@ class Scheduler:
 
         # The minimum chunk must not enlarge a short tail or boundary slice.
         n = min(requested, n)
+        default_step = self.config.prefill_step_size
+        if n < default_step < requested:
+            default_step_charge = self._predicted_chunk_transient(
+                default_step, kv_len, gathered_core=gathered_core
+            )
+            tracker = self._prefill_transient_tracker
+            measured_width = tracker.last_n_tokens_for(gathered_core)
+            if measured_width > default_step:
+                default_step_charge = max(
+                    default_step_charge, tracker.last_delta_bytes_for(gathered_core)
+                )
+            if measured_width > 0 and current + default_step_charge <= target:
+                n = default_step
 
         n = self._snap_chunk_size(n, requested)
 
@@ -6856,8 +6893,7 @@ class Scheduler:
         """
         active = max(0, int(mx.get_active_memory()))
         pooled = max(0, int(mx.get_cache_memory()))
-        cpu = max(0, int(get_phys_footprint()) - int(get_graphics_footprint()))
-        return active, active + pooled, cpu
+        return active, active + pooled, get_non_graphics_footprint()
 
     def _unowned_pool_bytes(self, n_tokens: int, pre_pool: int, post_pool: int) -> int:
         """Return pre-chunk pool this chunk did not fill, and record what it owns.
@@ -6883,6 +6919,7 @@ class Scheduler:
         loop_label: str,
         kv_len: int = 0,
         requested_step: int | None = None,
+        throttled: bool = False,
         gathered_core: bool = False,
         unowned_pool_bytes: int = 0,
     ) -> None:
@@ -6969,11 +7006,8 @@ class Scheduler:
                 delta,
             )
             return
-        if (
-            getattr(self, "_prefill_speed_priority", False)
-            and requested_step is not None
-            and n_tokens < requested_step
-        ):
+        partial = requested_step is not None and n_tokens < requested_step
+        if getattr(self, "_prefill_speed_priority", False) and partial:
             logger.debug(
                 "[throttle:%s] measure rid=%s n=%d delta=%.2fMB "
                 "(skipped: speed partial < requested_step=%d)",
@@ -6986,8 +7020,9 @@ class Scheduler:
             return
         if (
             unowned_pool_bytes > 0
-            and delta / n_tokens
+            and delta
             < self._prefill_transient_tracker.bytes_per_token_for(gathered_core)
+            * self._prefill_transient_tracker.scaled_tokens_for(gathered_core, n_tokens)
         ):
             return
         self._prefill_transient_tracker.update(
@@ -6996,6 +7031,7 @@ class Scheduler:
             floor_sample=n_tokens <= min_chunk,
             gathered_core=gathered_core,
             request_id=request_id,
+            cut_short=partial and not throttled,
         )
         logger.debug(
             "[throttle:%s] measure rid=%s n=%d kv_len=%d transient=%.2fMB unowned_pool=%.2fMB per_token=%.1fKB ewma=%.1fKB observed_max=%.1fMB samples=%d",
@@ -7523,6 +7559,7 @@ class Scheduler:
         token splitting) without running any model forward passes.
         """
         request.prefill_started_at = time.monotonic()
+        request.prefill_due = self._chunk_prefilled_tokens + len(tokens)
         if hasattr(self.model, "clear_vlm_position_state"):
             self.model.clear_vlm_position_state()
             _seed_text_only_mrope_delta_for_cached_prefill(self.model, request)
@@ -8057,6 +8094,7 @@ class Scheduler:
             plan.state.base_size + plan.state.tokens_processed for plan in plans
         )
         total_tokens = sum(plan.tokens for plan in plans)
+        self._chunk_prefilled_tokens += total_tokens
         for plan in plans:
             if getattr(plan.state.request, "benchmark_trace", False):
                 plan.state.request.benchmark_prefill_chunks.append(int(plan.tokens))
@@ -8111,6 +8149,7 @@ class Scheduler:
             loop_label="chunked_step",
             kv_len=kv_len,
             requested_step=head.requested_step,
+            throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
             unowned_pool_bytes=_unowned_pool,
         )
@@ -8793,7 +8832,6 @@ class Scheduler:
     ) -> None:
         """Advance in-flight prefills until decode fairness requires a yield.
 
-        Each request advances by at most one chunk per call. Deferred requests precede already-advanced requests in the next round.
         With packed prefill, later requests can ride in an earlier request's
         forward (see _plan_prefill_rows).
         Completed prefills are inserted into BatchGenerator and moved to self.running.
@@ -8826,6 +8864,8 @@ class Scheduler:
             # These chunks finish their requests; behind a longer head they
             # would wait for its whole prefill, so they run first.
             pending_prefills.sort(key=lambda request: not too_short_to_pack(request))
+        else:
+            pending_prefills.sort(key=lambda request: request.prefill_due)
         if first:
             pending_prefills.sort(key=lambda request: request.request_id not in first)
 
@@ -8939,10 +8979,11 @@ class Scheduler:
                     self._complete_chunked_prefill(
                         companion, plan.state, scheduled, None
                     )
-            if packed or contended:
-                # One forward per step after a pack or a contended chunk, so
-                # finished rows decode first. An uncontended lone head lets
-                # later prefills advance, as unpacked ones do.
+            if (
+                packed
+                or contended
+                or not (packing or done[0] or self._prefill_helper)
+            ):
                 still_prefilling.extend(pending_prefills[index + 1 :])
                 break
 
@@ -11992,12 +12033,22 @@ class Scheduler:
     def _should_defer_for_live_prefix(self, request: Request) -> bool:
         if self._pending_prefill_eviction_request is not None:
             return False
+        packed = Scheduler._packed_prefill_ready(
+            self
+        ) and Scheduler._packing_fits_contended_cap(self)
         for state in self._prefill_states.values():
             length = self._live_prefix_len(request, state.request)
+            due = self._chunk_prefilled_tokens + len(request.prompt_token_ids)
+            overtaken = sum(
+                other.tokens_remaining.shape[1]
+                for other in self._prefill_states.values()
+                if not packed
+                and due < other.request.prefill_due < state.request.prefill_due
+            )
             if length and (
                 0
                 < self._prefill_tokens_before_publish(state, length)
-                < length + len(request.prompt_token_ids)
+                < length + len(request.prompt_token_ids) - overtaken
             ):
                 return True
         return False
@@ -14685,7 +14736,8 @@ class Scheduler:
 
             request = self.waiting.popleft()
             try:
-                set_adapter(self._lora_wrappers, request.adapter)
+                if self._lora_switch is not None:
+                    self._lora_switch.select(request.adapter)
             except AdapterError as exc:
                 self.requests.pop(request.request_id, None)
                 self._clear_request_admission_bookkeeping(request.request_id)
@@ -17658,6 +17710,7 @@ class Scheduler:
         self.tokenizer = None
         self._logprob_detokenizer = None
         self._prefill_helper_retry = None  # Its helper holds the language model.
+        self._lora_switch = None
 
         # Release all cache-related references for GC
         if self._boundary_snapshot_store is not None:

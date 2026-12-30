@@ -265,6 +265,10 @@ from .model_settings import (
     specprefill_draft,
 )
 from .models.decision import DecisionContextLengthError, DecisionRequestError
+from .adapter.muse_glimmer import (
+    MUSE_GLIMMER_MODEL_TYPES,
+    compile_muse_glimmer_grammar,
+)
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.grammar import compile_answer_grammar
 from .patches.specprefill import DEFAULT_KEEP_RATE, DEFAULT_THRESHOLD
@@ -1579,12 +1583,29 @@ def _wake_process_memory_enforcer(*, active: bool = False) -> None:
         wake(active=active)
 
 
+async def _load_or_wait(
+    pool: EnginePool, model_id: str, http_request: FastAPIRequest | None, **kwargs
+) -> BaseEngine:
+    while True:
+        try:
+            return await pool.get_engine(model_id, **kwargs)
+        except InsufficientMemoryError:
+            if http_request is None or not pool.single_model_swap_pending(model_id):
+                raise
+        logger.info("'%s' waits for the busy model to finish", model_id)
+        while pool.single_model_swap_pending(model_id):
+            await asyncio.sleep(0.1)
+            if await http_request.is_disconnected():
+                raise HTTPException(status_code=499, detail="Client disconnected")
+
+
 async def get_engine(
     model_id: str | None = None,
     engine_type: EngineType = EngineType.LLM,
     _lease: bool = False,
     _leased_out: list | None = None,
     _allow_embedding: bool = False,
+    http_request: FastAPIRequest | None = None,
 ) -> Union[BaseEngine, EmbeddingEngine, RerankerEngine, DecisionEngine]:
     """
     Get engine for the specified model and type.
@@ -1659,7 +1680,7 @@ async def get_engine(
     if runtime_settings is not None:
         _lease_kwargs["runtime_settings"] = runtime_settings
     try:
-        engine = await pool.get_engine(model_id, **_lease_kwargs)
+        engine = await _load_or_wait(pool, model_id, http_request, **_lease_kwargs)
         if _lease and _leased_out is not None:
             _leased_out.append(model_id)
     except ModelNotFoundError as e:
@@ -1677,8 +1698,8 @@ async def get_engine(
             try:
                 _wake_process_memory_enforcer(active=True)
                 _fallback_kwargs = {"_lease": True} if _lease else {}
-                fb_engine = await pool.get_engine(
-                    _server_state.default_model, **_fallback_kwargs
+                fb_engine = await _load_or_wait(
+                    pool, _server_state.default_model, http_request, **_fallback_kwargs
                 )
                 if _lease and _leased_out is not None:
                     _leased_out.append(_server_state.default_model)
@@ -1812,6 +1833,7 @@ class _LLMEngineLease:
     model_id: str | None = None
     released: bool = False
     gpu_power_w: int | None = None
+    http_request: FastAPIRequest | None = None
 
     def limit_gpu_power(self, watts: int | None) -> None:
         limiter = _server_state.gpu_power_limiter
@@ -1926,6 +1948,7 @@ async def get_engine_for_model(
         _lease=True,
         _leased_out=leased,
         _allow_embedding=allow_embedding,
+        http_request=lease.http_request,
     )
     if leased:
         lease.model_id = leased[0]
@@ -1949,7 +1972,9 @@ def _serving_attribution(
     return resolved_model
 
 
-async def get_embedding_engine(model: str) -> EmbeddingEngine:
+async def get_embedding_engine(
+    model: str, http_request: FastAPIRequest
+) -> EmbeddingEngine:
     """
     Get embedding engine for the specified model.
 
@@ -1964,10 +1989,12 @@ async def get_embedding_engine(model: str) -> EmbeddingEngine:
     Raises:
         HTTPException: If model not found, is not an embedding model, or memory error
     """
-    return await get_engine(model, EngineType.EMBEDDING)
+    return await get_engine(model, EngineType.EMBEDDING, http_request=http_request)
 
 
-async def get_reranker_engine(model: str) -> RerankerEngine:
+async def get_reranker_engine(
+    model: str, http_request: FastAPIRequest
+) -> RerankerEngine:
     """
     Get reranker engine for the specified model.
 
@@ -1982,11 +2009,11 @@ async def get_reranker_engine(model: str) -> RerankerEngine:
     Raises:
         HTTPException: If model not found, is not a reranker model, or memory error
     """
-    return await get_engine(model, EngineType.RERANKER)
+    return await get_engine(model, EngineType.RERANKER, http_request=http_request)
 
 
 @asynccontextmanager
-async def acquire_embedding_engine(model: str):
+async def acquire_embedding_engine(model: str, http_request: FastAPIRequest):
     """Acquire an embedding engine with an atomic, eviction-proof in-use lease.
 
     Resolves + loads + validates exactly like get_embedding_engine, but holds
@@ -1996,7 +2023,11 @@ async def acquire_embedding_engine(model: str):
     """
     leased: list = []
     engine = await get_engine(
-        model, EngineType.EMBEDDING, _lease=True, _leased_out=leased
+        model,
+        EngineType.EMBEDDING,
+        _lease=True,
+        _leased_out=leased,
+        http_request=http_request,
     )
     try:
         yield engine
@@ -2006,14 +2037,18 @@ async def acquire_embedding_engine(model: str):
 
 
 @asynccontextmanager
-async def acquire_reranker_engine(model: str):
+async def acquire_reranker_engine(model: str, http_request: FastAPIRequest):
     """Acquire a reranker engine with an atomic, eviction-proof in-use lease.
 
     See acquire_embedding_engine for the lease/release contract.
     """
     leased: list = []
     engine = await get_engine(
-        model, EngineType.RERANKER, _lease=True, _leased_out=leased
+        model,
+        EngineType.RERANKER,
+        _lease=True,
+        _leased_out=leased,
+        http_request=http_request,
     )
     try:
         yield engine
@@ -2029,7 +2064,11 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
     """
     leased: list[str] = []
     engine = await get_engine(
-        model, EngineType.DECISION, _lease=True, _leased_out=leased
+        model,
+        EngineType.DECISION,
+        _lease=True,
+        _leased_out=leased,
+        http_request=lease.http_request,
     )
     if leased:
         lease.model_id = leased[0]
@@ -4575,7 +4614,7 @@ async def create_embeddings(
     # model still 400/404s before we start the streaming response. The actual
     # eviction-proof lease is taken inside _build_embeddings, which is where
     # the engine is used (the StreamingResponse runs that coroutine later).
-    await get_embedding_engine(request.model)
+    await get_embedding_engine(request.model, http_request)
 
     if request.items is not None:
         embedding_inputs = normalize_embedding_items(request.items)
@@ -4592,7 +4631,7 @@ async def create_embeddings(
     async def _build_embeddings():
         start_time = time.perf_counter()
         try:
-            async with acquire_embedding_engine(request.model) as engine:
+            async with acquire_embedding_engine(request.model, http_request) as engine:
                 output = await engine.embed(
                     embedding_inputs,
                     max_length=max_length,
@@ -4690,6 +4729,7 @@ def normalize_documents(documents: list[str] | list[dict]) -> list[str]:
 @app.post("/v1/rerank")
 async def create_rerank(
     request: RerankRequest,
+    http_request: FastAPIRequest,
     _: bool = Depends(verify_inference_api_key),
 ) -> RerankResponse:
     """
@@ -4725,7 +4765,7 @@ async def create_rerank(
 
     # Validate the model up front (resolves + loads + type-checks). The
     # eviction-proof lease is held only around the actual rerank() call below.
-    await get_reranker_engine(request.model)
+    await get_reranker_engine(request.model, http_request)
 
     # Preserve original structure for the engine (multimodal rerankers need
     # dicts with 'image'), but keep a normalized text view for logging and
@@ -4744,7 +4784,7 @@ async def create_rerank(
 
     max_length = get_rerank_max_length(request.model, request.max_length)
 
-    async with acquire_reranker_engine(request.model) as engine:
+    async with acquire_reranker_engine(request.model, http_request) as engine:
         output = await engine.rerank(
             query=request.query,
             documents=documents_raw,
@@ -4828,7 +4868,7 @@ async def create_systemone(
     # Tokenize and preprocess images before the keepalive response starts, so
     # request errors keep their real status codes.
     # The lease keeps the model loaded from encode() to the response.
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     reads_text = any(question.type == "text" for question in request.questions.values())
     try:
         if _is_decision_model(request.model):
@@ -4947,7 +4987,7 @@ async def create_decisions(
     _reject_lone_surrogates(request)
 
     # The lease keeps the model loaded until the response is sent.
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
@@ -5091,7 +5131,7 @@ async def create_completion(
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
@@ -5575,7 +5615,7 @@ async def create_chat_completion(
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
 
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
@@ -6379,10 +6419,12 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
+    if reasoning_parser is None and engine.model_type in MUSE_GLIMMER_MODEL_TYPES:
+        return "muse_glimmer"
     return reasoning_parser
 
 
-_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2"})
+_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2", "muse_glimmer"})
 
 
 def _grammar_tool_markers(engine, tools, reasoning_parser) -> tuple[str, str] | None:
@@ -6438,6 +6480,13 @@ def _compile_with_structural_tag(
     if reasoning_parser == "mistral_large5":
         return compile_mistral5_grammar(
             compiler, fmt, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
+        )
+    if reasoning_parser == "muse_glimmer":
+        return compile_muse_glimmer_grammar(
+            compiler,
+            fmt,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            tools=tools,
         )
     if reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
@@ -8686,7 +8735,7 @@ async def create_anthropic_message(
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
 
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
@@ -9316,7 +9365,7 @@ async def create_response(
     )
 
     load_start = time.perf_counter()
-    lease = _LLMEngineLease()
+    lease = _LLMEngineLease(http_request=http_request)
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
